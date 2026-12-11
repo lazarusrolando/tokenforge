@@ -1,0 +1,157 @@
+from __future__ import annotations
+
+import codecs
+import os
+import shutil
+import subprocess
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from queue import Empty, Full, Queue
+from threading import Event, Thread
+from typing import BinaryIO
+
+CAPTURE_LIMIT = 2 * 1024 * 1024
+
+
+class LaunchError(Exception):
+    def __init__(self, message: str, status: int):
+        super().__init__(message)
+        self.status = status
+
+
+def launch(argv: Sequence[str], *, capture: bool = False) -> subprocess.Popen[bytes]:
+    command = list(argv)
+    if os.name == "nt":
+        # Windows can implicitly invoke cmd.exe for batch files even with shell=False.
+        # Pass an absolute executable path to CreateProcess rather than letting it search.
+        located = shutil.which(command[0])
+        if located is None:
+            raise LaunchError("executable not found. Use a native .exe or .com file on Windows.", 127)
+        executable = Path(located).absolute()
+        try:
+            target = executable.resolve(strict=True)
+        except (OSError, RuntimeError) as error:
+            raise LaunchError("could not resolve the executable.", 126) from error
+        native_suffixes = {".exe", ".com"}
+        if executable.suffix.lower() not in native_suffixes or target.suffix.lower() not in native_suffixes:
+            raise LaunchError("Windows batch files and scripts require an explicitly chosen native interpreter.", 126)
+        command[0] = str(executable)
+
+    pipe = subprocess.PIPE if capture else None
+    try:
+        return subprocess.Popen(command, shell=False, stdout=pipe, stderr=pipe)
+    except FileNotFoundError as error:
+        raise LaunchError("executable not found.", 127) from error
+    except (OSError, ValueError) as error:
+        raise LaunchError("could not start the executable.", 126) from error
+
+
+class Output:
+    def __init__(self) -> None:
+        self.streams = (sys.stdout, sys.stderr)
+        self.decoders = tuple(
+            codecs.getincrementaldecoder("utf-8")(errors="replace")
+            if os.name == "nt" and stream.isatty() else None
+            for stream in self.streams
+        )
+
+    def write(self, channel: int, data: bytes, *, final: bool = False) -> None:
+        stream = self.streams[channel]
+        decoder = self.decoders[channel]
+        if decoder is None:
+            stream.buffer.write(data)
+        else:
+            stream.write(decoder.decode(data, final=final))
+        stream.flush()
+
+
+@dataclass(frozen=True)
+class Capture:
+    returncode: int
+    byte_count: int
+    streams: tuple[bytes, bytes] | None
+
+
+def collect(argv: Sequence[str], output: Output, limit: int = CAPTURE_LIMIT) -> Capture:
+    process = launch(argv, capture=True)
+    assert process.stdout is not None and process.stderr is not None
+    queue: Queue[tuple[int, bytes | OSError]] = Queue(maxsize=8)
+    stopped = Event()
+
+    def send(channel: int, data: bytes | OSError) -> bool:
+        while not stopped.is_set():
+            try:
+                queue.put((channel, data), timeout=0.1)
+                return True
+            except Full:
+                continue
+        return False
+
+    def read_pipe(channel: int, pipe: BinaryIO) -> None:
+        try:
+            with pipe:
+                while not stopped.is_set():
+                    chunk = pipe.read1(64 * 1024)
+                    if not send(channel, chunk) or not chunk:
+                        break
+        except OSError as error:
+            send(channel, error)
+
+    buffers = (bytearray(), bytearray())
+    byte_count = 0
+    finished = 0
+    streaming = False
+    try:
+        for channel, pipe in enumerate((process.stdout, process.stderr)):
+            Thread(target=read_pipe, args=(channel, pipe), daemon=True).start()
+        while finished < 2:
+            try:
+                channel, chunk = queue.get(timeout=0.2)
+            except Empty:
+                # A finite wait allows Ctrl+C to interrupt an idle Windows pipe reader.
+                continue
+            if isinstance(chunk, OSError):
+                raise chunk
+            if not chunk:
+                finished += 1
+                continue
+            byte_count += len(chunk)
+            if not streaming and byte_count > limit:
+                for index, buffered in enumerate(buffers):
+                    output.write(index, bytes(buffered))
+                    buffered.clear()
+                streaming = True
+            if streaming:
+                output.write(channel, chunk)
+            else:
+                buffers[channel].extend(chunk)
+        returncode = process.wait()
+    except BaseException:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        raise
+    finally:
+        stopped.set()
+
+    if streaming:
+        for channel in range(2):
+            output.write(channel, b"", final=True)
+        return Capture(returncode, byte_count, None)
+    return Capture(returncode, byte_count, (bytes(buffers[0]), bytes(buffers[1])))
+
+
+def run_raw(argv: Sequence[str]) -> int:
+    with launch(argv) as process:
+        return process.wait()
+
+
+def shell_status(returncode: int) -> int:
+    if os.name != "nt" and returncode < 0:
+        return 128 - returncode
+    if os.name == "nt" and returncode >= 2**31:
+        # SystemExit accepts a signed C int on Windows; retain the DWORD bit pattern.
+        return returncode - 2**32
+    return returncode

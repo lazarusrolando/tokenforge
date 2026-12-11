@@ -1,0 +1,14 @@
+[  0%] Building CXX object CMakeFiles/demo.dir/src/module_1.cpp.obj
+[  8%] Building CXX object CMakeFiles/demo.dir/src/module_2.cpp.obj
+[ 16%] Building CXX object CMakeFiles/demo.dir/src/module_3.cpp.obj
+[ 24%] Building CXX object CMakeFiles/demo.dir/src/module_4.cpp.obj
+[ 32%] Building CXX object CMakeFiles/demo.dir/src/module_5.cpp.obj
+[ 40%] Building CXX object CMakeFiles/demo.dir/src/module_6.cpp.obj
+[ 48%] Building CXX object CMakeFiles/demo.dir/src/module_7.cpp.obj
+[ 56%] Building CXX object CMakeFiles/demo.dir/src/module_8.cpp.obj
+[ 64%] Building CXX object CMakeFiles/demo.dir/src/module_9.cpp.obj
+[ 72%] Building CXX object CMakeFiles/demo.dir/src/module_10.cpp.obj
+[ 80%] Building CXX object CMakeFiles/demo.dir/src/module_11.cpp.obj
+[ 88%] Building CXX object CMakeFiles/demo.dir/src/module_12.cpp.obj
+[100%] Linking CXX executable demo.exe
+[100%] Built target demo

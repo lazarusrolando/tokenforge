@@ -1,0 +1,7 @@
+[  4%] Building CXX object CMakeFiles/demo.dir/src/alpha.cpp.obj
+[  8%] Building CXX object CMakeFiles/demo.dir/src/beta.cpp.obj
+[ 12%] Building CXX object CMakeFiles/demo.dir/src/gamma.cpp.obj
+src/gamma.cpp:12:3: error: 'missing_symbol' was not declared in this scope
+   12 |   missing_symbol();
+      |   ^~~~~~~~~~~~~~
+gmake: *** [Makefile:91: all] Error 2
