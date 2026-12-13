@@ -34,6 +34,11 @@ def parser() -> argparse.ArgumentParser:
     target.add_argument("--claude", dest="agents", action="store_const", const=("Claude Code",))
     target.add_argument("--all", dest="agents", action="store_const", const=tuple(SKILL_PATHS))
     commands.add_parser("doctor", help="inspect local configuration")
+    serve = commands.add_parser("serve", help="start the local MCP server (desktop extra required)")
+    serve.add_argument("--policy", required=True, type=Path)
+    desktop = commands.add_parser("desktop", help="install the local MCP server for a desktop app")
+    desktop.add_argument("agent", choices=("codex", "claude", "all"))
+    desktop.add_argument("--policy", required=True, type=Path)
     return root
 
 
@@ -167,11 +172,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return init(options.agents)
             case "doctor":
                 return doctor()
+            case "serve":
+                from .server import serve
+                return serve(options.policy)
+            case "desktop":
+                from .desktop import install
+                agents = ("codex", "claude") if options.agent == "all" else (options.agent,)
+                for agent in agents:
+                    print(f"{agent} {install(agent, options.policy)}")
+                return 0
     except LaunchError as error:
         notice(str(error))
         return error.status
     except KeyboardInterrupt:
         return 130
+    except ImportError:
+        notice('Install the desktop extra with pip install "tokenforge[desktop]" from the project directory or wheel.')
+        return 1
+    except (ValueError, KeyError, TypeError) as error:
+        notice(f"Invalid configuration: {error}")
+        return 1
     except (OSError, sqlite3.Error):
         notice("could not complete the operation.")
         return 1

@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +22,7 @@ class LaunchError(Exception):
         self.status = status
 
 
-def launch(argv: Sequence[str], *, capture: bool = False) -> subprocess.Popen[bytes]:
+def launch(argv: Sequence[str], *, capture: bool = False, cwd=None, isolated_input=False) -> subprocess.Popen[bytes]:
     command = list(argv)
     if os.name == "nt":
         # Windows can implicitly invoke cmd.exe for batch files even with shell=False.
@@ -41,7 +42,8 @@ def launch(argv: Sequence[str], *, capture: bool = False) -> subprocess.Popen[by
 
     pipe = subprocess.PIPE if capture else None
     try:
-        return subprocess.Popen(command, shell=False, stdout=pipe, stderr=pipe)
+        return subprocess.Popen(command, shell=False, stdout=pipe, stderr=pipe, cwd=cwd,
+                                stdin=subprocess.DEVNULL if isolated_input else None)
     except FileNotFoundError as error:
         raise LaunchError("executable not found.", 127) from error
     except (OSError, ValueError) as error:
@@ -74,8 +76,10 @@ class Capture:
     streams: tuple[bytes, bytes] | None
 
 
-def collect(argv: Sequence[str], output: Output, limit: int = CAPTURE_LIMIT) -> Capture:
-    process = launch(argv, capture=True)
+def collect(argv: Sequence[str], output: Output, limit: int = CAPTURE_LIMIT, *, cwd=None,
+            timeout: float | None = None, isolated_input=False) -> Capture:
+    process = launch(argv, capture=True, cwd=cwd, isolated_input=isolated_input)
+    deadline = time.monotonic() + timeout if timeout is not None else None
     assert process.stdout is not None and process.stderr is not None
     queue: Queue[tuple[int, bytes | OSError]] = Queue(maxsize=8)
     stopped = Event()
@@ -107,6 +111,8 @@ def collect(argv: Sequence[str], output: Output, limit: int = CAPTURE_LIMIT) -> 
         for channel, pipe in enumerate((process.stdout, process.stderr)):
             Thread(target=read_pipe, args=(channel, pipe), daemon=True).start()
         while finished < 2:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Command exceeded its time limit")
             try:
                 channel, chunk = queue.get(timeout=0.2)
             except Empty:
@@ -127,7 +133,11 @@ def collect(argv: Sequence[str], output: Output, limit: int = CAPTURE_LIMIT) -> 
                 output.write(channel, chunk)
             else:
                 buffers[channel].extend(chunk)
-        returncode = process.wait()
+        remaining = max(0.01, deadline - time.monotonic()) if deadline is not None else None
+        try:
+            returncode = process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired as error:
+            raise TimeoutError("Command exceeded its time limit") from error
     except BaseException:
         if process.poll() is None:
             process.kill()

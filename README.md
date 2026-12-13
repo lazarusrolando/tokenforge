@@ -65,4 +65,27 @@ In an interactive Claude Code session, `/tokenforge` can invoke the skill. Codex
 
 On Linux and macOS, use `.venv/bin/python` and `tests/measure_fixtures.py`. The fixture script uses synthetic terminal outputs and reports measured byte sizes and estimated token counts. The fixtures do not measure model billing, latency, or savings over a real coding session.
 
-The MVP covers local terminal output. MCP integration, context optimization, and semantic retrieval are future work.
+## Desktop integration in v0.2
+
+Install the optional MCP dependencies with `python -m pip install ".[desktop]"` from this project. The base CLI continues to work with the standard library. The desktop extra uses the MCP Python SDK and tomlkit.
+
+Create a local JSON policy with an absolute workspace and named command argument lists. On Windows, for example, adjust the paths in this policy to your machine.
+
+```json
+{
+  "workspace": "C:/projects/my-project",
+  "commands": {
+    "status": ["C:/Program Files/Git/cmd/git.exe", "status"]
+  },
+  "timeout_seconds": 30,
+  "allow_raw": false
+}
+```
+
+Run `tf desktop all --policy C:/path/to/policy.json` to install the server configuration, or replace `all` with `codex` or `claude`. The installer merges the entry into Codex's `config.toml` or Claude Desktop's `claude_desktop_config.json`, retains other settings, and refuses to replace a different existing TokenForge entry. Restart the desktop app to load the tools. The registered interpreter and policy paths must remain available.
+
+`tf serve --policy C:/path/to/policy.json` starts the stdio MCP server. It exposes `tokenforge_run`, `tokenforge_recall`, and `tokenforge_stats`. Ask the desktop agent to use `tokenforge_run` with task `status`. Command presets fix the executable, arguments, and working directory in the local policy. Only configure commands and workspaces you trust. Processes run with your account permissions, and command presets can run project scripts or child processes. This policy is an execution allowlist, with the operating system's permissions providing the security boundary.
+
+Raw retention requires both `allow_raw` in the policy and `keep_raw` in the tool call. Enabling raw access permits recall of captures in the current user's TokenForge archive. Output over 2 MiB or a timeout stops the direct child and returns an explicit incomplete-output error. Child processes started by the command can outlive it. Use the terminal CLI for long-running or large-output tasks. MCP output represents binary data as base64 and reports command exit codes separately from transport errors.
+
+Token estimates cover command output and exclude protocol envelopes, tool definitions, and agent prompts. An agent must choose the TokenForge tools to receive compressed results. Context optimization and semantic retrieval remain future work.
