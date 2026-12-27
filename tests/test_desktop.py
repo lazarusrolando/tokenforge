@@ -36,7 +36,7 @@ class DesktopTests(unittest.TestCase):
         self.addCleanup(env.stop)
 
     def test_permissions_failure_timeout_and_overflow(self):
-        self.assertEqual(load_policy(self.path), self.policy)
+        self.assertEqual(load_policy(self.path), {**self.policy, "workspace": str(self.root.resolve())})
         with self.assertRaises(ValueError):
             run_task(self.policy, "arbitrary")
         with self.assertRaises(ValueError):
