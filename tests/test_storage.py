@@ -31,6 +31,12 @@ class StorageTests(unittest.TestCase):
         with patch.object(storage.time, "time", return_value=storage.time.time() + storage.RAW_AGE_SECONDS + 5):
             self.assertIsNone(storage.recall_raw(second))
 
+    def test_shorter_expiry_survives_environment_change(self):
+        with patch.dict(os.environ, TOKENFORGE_RETENTION_DAYS="1"):
+            cid = storage.retain_raw(b"ok", b"", 0)
+        with patch.object(storage.time, "time", return_value=storage.time.time()+86401):
+            self.assertIsNone(storage.recall_raw(cid))
+
     def test_raw_capture_count(self):
         with patch.object(storage, "RAW_ROWS", 2):
             original = storage.retain_raw(b"original", b"", 0)

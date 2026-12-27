@@ -3,6 +3,7 @@ from __future__ import annotations
 import codecs
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -43,6 +44,7 @@ def launch(argv: Sequence[str], *, capture: bool = False, cwd=None, isolated_inp
     pipe = subprocess.PIPE if capture else None
     try:
         return subprocess.Popen(command, shell=False, stdout=pipe, stderr=pipe, cwd=cwd,
+                                start_new_session=isolated_input and os.name == 'posix',
                                 stdin=subprocess.DEVNULL if isolated_input else None)
     except FileNotFoundError as error:
         raise LaunchError("executable not found.", 127) from error
@@ -76,9 +78,30 @@ class Capture:
     streams: tuple[bytes, bytes] | None
 
 
+def windows_job(process):
+    """Best-effort process grouping. Nested job assignment can be denied."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.CreateJobObjectW(None, None)
+    if not handle:
+        return None
+    # CPython's Popen keeps the process handle open until finalization.
+    if not kernel.AssignProcessToJobObject(handle, int(process._handle)):
+        kernel.CloseHandle(handle)
+        return None
+    return kernel, handle
+
+
 def collect(argv: Sequence[str], output: Output, limit: int = CAPTURE_LIMIT, *, cwd=None,
             timeout: float | None = None, isolated_input=False) -> Capture:
     process = launch(argv, capture=True, cwd=cwd, isolated_input=isolated_input)
+    job = windows_job(process) if os.name == "nt" and isolated_input else None
     deadline = time.monotonic() + timeout if timeout is not None else None
     assert process.stdout is not None and process.stderr is not None
     queue: Queue[tuple[int, bytes | OSError]] = Queue(maxsize=8)
@@ -139,11 +162,20 @@ def collect(argv: Sequence[str], output: Output, limit: int = CAPTURE_LIMIT, *, 
         except subprocess.TimeoutExpired as error:
             raise TimeoutError("Command exceeded its time limit") from error
     except BaseException:
+        if job:
+            job[0].TerminateJobObject(job[1], 1)
+        if isolated_input and os.name == "posix":
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # Group already exited.
         if process.poll() is None:
             process.kill()
             process.wait()
         raise
     finally:
+        if job:
+            job[0].CloseHandle(job[1])
         stopped.set()
 
     if streaming:

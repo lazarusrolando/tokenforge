@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
 import stat
@@ -18,7 +19,8 @@ RAW_BYTES = 16 * 1024 * 1024
 RAW_AGE_SECONDS = 7 * 24 * 60 * 60
 METRICS_FILE = "metrics.sqlite3"
 ARCHIVE_FILE = "raw.sqlite3"
-SQLITE_LIMITS = {METRICS_FILE: 1024 * 1024, ARCHIVE_FILE: 32 * 1024 * 1024}
+CONTEXT_FILE = "context.sqlite3"
+SQLITE_LIMITS = {CONTEXT_FILE: 16 * 1024 * 1024, METRICS_FILE: 1024 * 1024, ARCHIVE_FILE: 32 * 1024 * 1024}
 ARCHIVE_HEADER = struct.Struct("!I")
 
 
@@ -91,19 +93,24 @@ def database(filename: str, *, create: bool = False):
             yield connection
 
 
-def record_metrics(before: int, after: int, failed: bool) -> None:
+def record_metrics(before: int, after: int, failed: bool, *, root=None, sid=None,
+                   category="unknown", filter_id=None, duration_ms=None, code=None, reason=None) -> None:
     with database(METRICS_FILE, create=True) as connection:
         assert connection is not None
+        connection.execute("BEGIN IMMEDIATE")
         connection.execute("""
             CREATE TABLE IF NOT EXISTS metrics (
                 id INTEGER PRIMARY KEY, before_bytes INTEGER NOT NULL,
                 after_bytes INTEGER NOT NULL, failed INTEGER NOT NULL
             )
         """)
-        connection.execute(
-            "INSERT INTO metrics (before_bytes, after_bytes, failed) VALUES (?, ?, ?)",
-            (before, after, int(failed)),
-        )
+        migrate(connection, "metrics", {"scope": "TEXT", "sid": "TEXT", "category": "TEXT",
+                "filter_id": "TEXT", "created": "INTEGER", "duration_ms": "REAL", "code": "INTEGER",
+                "reason": "TEXT"})
+        connection.execute("""INSERT INTO metrics (before_bytes,after_bytes,failed,scope,sid,
+            category,filter_id,created,duration_ms,code,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (before, after, int(failed), workspace(root), sid, category, filter_id,
+             int(time.time()), duration_ms, code, reason))
         connection.execute("DELETE FROM metrics WHERE id <= last_insert_rowid() - ?", (METRIC_ROWS,))
 
 
@@ -122,7 +129,29 @@ def usage() -> tuple[int, int, int, int, int, int]:
         """).fetchone()
 
 
-def retain_raw(stdout: bytes, stderr: bytes, returncode: int) -> str:
+def workspace(root=None) -> str:
+    return hashlib.sha256(os.fsencode(os.path.normcase(str(Path(root or ".").resolve())))).hexdigest()
+
+
+def migrate(connection: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
+    # Only developer-defined identifiers and types are supplied here.
+    existing = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+    for column, kind in columns.items():
+        if column not in existing:
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+
+
+def retention() -> int:
+    try:
+        days = int(os.environ.get("TOKENFORGE_RETENTION_DAYS", "7"))
+    except ValueError as error:
+        raise OSError("Invalid retention days") from error
+    if not 1 <= days <= 7:
+        raise OSError("Choose 1 to 7 retention days")
+    return min(RAW_AGE_SECONDS, days * 86400)
+
+
+def retain_raw(stdout: bytes, stderr: bytes, returncode: int, *, root=None) -> str:
     payload = ARCHIVE_HEADER.pack(len(stdout)) + stdout + stderr
     if os.name == "nt":
         payload = windows_protect(payload)
@@ -132,16 +161,18 @@ def retain_raw(stdout: bytes, stderr: bytes, returncode: int) -> str:
     now = int(time.time())
     with database(ARCHIVE_FILE, create=True) as connection:
         assert connection is not None
+        connection.execute("BEGIN IMMEDIATE")
         connection.execute("""
             CREATE TABLE IF NOT EXISTS captures (
                 seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, created INTEGER NOT NULL,
                 returncode INTEGER NOT NULL, payload BLOB NOT NULL
             )
         """)
-        connection.execute("DELETE FROM captures WHERE created <= ?", (now - RAW_AGE_SECONDS,))
+        migrate(connection, "captures", {"scope": "TEXT", "expires": "INTEGER"})
+        connection.execute("DELETE FROM captures WHERE created <= ? OR expires <= ?", (now - retention(), now))
         connection.execute(
-            "INSERT INTO captures (id, created, returncode, payload) VALUES (?, ?, ?, ?)",
-            (capture_id, now, returncode, payload),
+            "INSERT INTO captures (id, created, returncode, payload, scope, expires) VALUES (?, ?, ?, ?, ?, ?)",
+            (capture_id, now, returncode, payload, workspace(root), now + retention()),
         )
         connection.execute("""
             DELETE FROM captures WHERE seq IN (
@@ -155,14 +186,19 @@ def retain_raw(stdout: bytes, stderr: bytes, returncode: int) -> str:
     return capture_id
 
 
-def recall_raw(capture_id: str) -> tuple[bytes, bytes, int] | None:
+def recall_raw(capture_id: str, *, root=None) -> tuple[bytes, bytes, int] | None:
     with database(ARCHIVE_FILE) as connection:
         if connection is None or not connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'captures'"
         ).fetchone():
             return None
-        connection.execute("DELETE FROM captures WHERE created <= ?", (int(time.time()) - RAW_AGE_SECONDS,))
-        row = connection.execute("SELECT payload, returncode FROM captures WHERE id = ?", (capture_id,)).fetchone()
+        connection.execute("BEGIN IMMEDIATE")
+        migrate(connection, "captures", {"scope": "TEXT", "expires": "INTEGER"})
+        now = int(time.time())
+        connection.execute("DELETE FROM captures WHERE created <= ? OR expires <= ?", (now - retention(), now))
+        row = connection.execute(
+            "SELECT payload, returncode FROM captures WHERE id=? AND (scope=? OR (scope IS NULL AND ?))",
+            (capture_id, workspace(root), root is None)).fetchone()
     if row is None:
         return None
     payload, returncode = row

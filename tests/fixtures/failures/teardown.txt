@@ -1,0 +1,2 @@
+___ ERROR at teardown of test_b ___
+E RuntimeError

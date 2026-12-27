@@ -1,6 +1,8 @@
 import asyncio
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -68,6 +70,18 @@ class DesktopTests(unittest.TestCase):
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
 
+        from tokenforge.session import session
+        from tokenforge.storage import retain_raw
+        sid = session("start", root=self.root)["id"]
+        foreign = retain_raw(b"private", b"", 0, root=self.root.parent)
+        (self.root / "a.py").write_text("def a():\n    password = 'never_return'\n")
+        self.policy.update(allow_inspect=True, redact=True)
+        git = shutil.which("git")
+        if git:
+            subprocess.run([git, "init", "-q"], cwd=self.root, check=True)
+            subprocess.run([git, "add", "a.py"], cwd=self.root, check=True)
+            self.policy["git_executable"] = git
+        self.path.write_text(json.dumps(self.policy))
         async def verify():
             params = StdioServerParameters(command=sys.executable,
                 args=["-m", "tokenforge", "serve", "--policy", str(self.path)],
@@ -77,7 +91,27 @@ class DesktopTests(unittest.TestCase):
                     await client.initialize()
                     tools = await client.list_tools()
                     self.assertEqual({tool.name for tool in tools.tools},
-                        {"tokenforge_run", "tokenforge_recall", "tokenforge_stats"})
+                        {"tokenforge_run", "tokenforge_recall", "tokenforge_stats",
+                         "tokenforge_session_stats", "tokenforge_inspect_file", "tokenforge_file_outline",
+                         "tokenforge_get_symbol", "tokenforge_diff_summary", "tokenforge_get_diff_hunk",
+                         "tokenforge_check_freshness"})
+                    for name, args in (("inspect_file", {"path": "a.py"}), ("file_outline", {"path": "a.py"}),
+                                       ("get_symbol", {"path": "a.py", "symbol": "a"}),
+                                       ("check_freshness", {"path": "a.py", "session_id": sid}),
+                                       ("session_stats", {"session_id": sid})):
+                        call = await client.call_tool("tokenforge_" + name, args)
+                        self.assertFalse(call.isError, call.content)
+                        self.assertNotIn("never_return", call.content[0].text)
+                    if git:
+                        for name, args in (("diff_summary", {"staged": True}),
+                                           ("get_diff_hunk", {"path": "a.py", "hunk": 1, "staged": True})):
+                            call = await client.call_tool("tokenforge_" + name, args)
+                            self.assertFalse(call.isError, call.content)
+                            self.assertNotIn("never_return", call.content[0].text)
+                    for name, args in (("inspect_file", {"path": "../a.py"}),
+                                       ("diff_summary", {"path": "../a.py"}), ("get_diff_hunk", {"path": "a.py", "hunk": 1}),
+                                       ("recall", {"capture_id": foreign})):
+                        self.assertTrue((await client.call_tool("tokenforge_" + name, args)).isError)
                     result = await client.call_tool("tokenforge_run", {"task": "echo", "keep_raw": True})
                     self.assertTrue(result.isError)
                     payload = json.loads(result.content[0].text)

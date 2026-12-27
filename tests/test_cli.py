@@ -33,6 +33,26 @@ class CliTests(unittest.TestCase):
     def child(self, action, source, *args):
         return self.tf(*action, "--", sys.executable, "-c", source, *args)
 
+    @unittest.skipUnless(shutil.which("git"), "requires Git")
+    def test_session_cli_round_trip(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.cwd, check=True)
+        self.env.update(LC_ALL="C", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        for i in range(20):
+            (self.cwd / f"example-{i}.txt").touch()
+        sid = self.tf("session", "start").stdout.decode().strip()
+        args = ("run", "--session", sid, "--keep-raw")
+        command = ("--", "git", "status")
+        first = self.tf(*args, *command)
+        self.assertIn(b"example-1.txt", first.stdout)
+        self.assertIn(b"Unchanged since capture", self.tf(*args, *command).stdout)
+        (self.cwd / "extra.txt").touch()
+        delta = self.tf(*args, *command)
+        self.assertIn(b"+ Untracked files: extra.txt", delta.stdout)
+        self.assertIn(b"example-1.txt", self.tf(*args, "--no-dedupe", *command).stdout)
+        stats = json.loads(self.tf("stats", "--session", sid, "--json").stdout)
+        self.assertEqual(stats["filters"]["session"]["runs"], 2)
+        self.assertIn(b"<!doctype html>", self.tf("report", "--html").stdout)
+
     def test_argv_is_literal_in_run_and_raw(self):
         args = ("two words", "a&b", "x|y", "--", 'with"quote', "tokenforge-secret")
         for action in ("run", "raw"):

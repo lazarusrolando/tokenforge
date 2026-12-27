@@ -1,0 +1,5 @@
+E ConnectionError
+E ConnectionError
+FAILED a.py::test_a
+FAILED a.py::test_b
+2 failed in 0.2s

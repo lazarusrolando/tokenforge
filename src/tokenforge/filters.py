@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from itertools import groupby
-from pathlib import Path
 
 GIT_HINTS = frozenset({
     b'  (use "git add <file>..." to include in what will be committed)',
@@ -57,35 +56,12 @@ def cmake_progress(lines: list[bytes]) -> bytes:
     return collapse_progress(lines, CMAKE_PROGRESS, b"CMake compile-progress")
 
 
-def select_filter(argv: Sequence[str]) -> Callable[[list[bytes]], bytes] | None:
-    name = Path(argv[0]).name.lower().removesuffix(".exe")
-    args = list(argv[1:])
-    if name == "git" and args[:1] == ["status"] and args[1:] in ([], ["--long"]):
-        return git_status
-    if re.fullmatch(r"python(?:3(?:\.\d+)?)?", name) and args[:2] == ["-m", "pytest"]:
-        name, args = "pytest", args[2:]
-    if name == "pytest" and args in (["-q"], ["--quiet"]):
-        return pytest_progress
-    if name == "cmake" and len(args) == 2 and args[0] == "--build":
-        return cmake_progress
-    return None
+def select_filter(argv: Sequence[str]):
+    from .engine import match
+    item = match(argv)
+    return item.transform if item else None
 
 
-def compress(argv: Sequence[str], stdout: bytes, stderr: bytes, returncode: int) -> bytes:
-    if returncode or stderr or not stdout:
-        return stdout
-    selected = select_filter(argv)
-    if selected is None or NON_TEXT.search(stdout):
-        return stdout
-    try:
-        text = stdout.decode("utf-8")
-    except UnicodeDecodeError:
-        return stdout
-    if text.lstrip().startswith(("{", "[\"", "[[", "<", '"', "---\n", "---\r\n")):
-        return stdout
-    # Split on LF only. bytes.splitlines() also splits some non-LF control characters.
-    records = stdout.split(b"\n")
-    lines = [record + b"\n" for record in records[:-1]]
-    if records[-1]:
-        lines.append(records[-1])
-    return selected(lines)
+def compress(argv: Sequence[str], stdout: bytes, stderr: bytes, returncode: int, mode="safe") -> bytes:
+    from .engine import process
+    return process(argv, stdout, stderr, returncode, mode).data
